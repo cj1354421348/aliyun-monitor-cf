@@ -195,6 +195,69 @@ test('流量安全 + Stopped：下发 StartInstance 并记 pending_start_ts', as
   assert.ok(ctx.state['i-abc123']?.pending_start_ts, '应记下等待验证的启动时间');
 });
 
+test('开机指令下发即通知，不等下轮验证', async () => {
+  world.trafficGb = 10;
+  world.status = 'Stopped';
+  const { ctx } = await makeContext();
+
+  await runStart(ctx);
+
+  // 关键：这一轮就该有消息，不能等到下一次 start tick 的 resumed
+  assert.equal(world.messages.length, 1);
+  assert.match(world.messages[0]!, /开机通知/);
+  assert.match(world.messages[0]!, /已下发开机指令/);
+  assert.match(world.messages[0]!, /当前流量: 10\.00GB/);
+});
+
+test('开机通知带账户余额行', async () => {
+  world.trafficGb = 10;
+  world.status = 'Stopped';
+  const { ctx } = await makeContext();
+
+  await runStart(ctx);
+
+  assert.match(world.messages[0]!, /账户余额: 12\.34 CNY/);
+});
+
+test('开机通知不写任何事件时间戳（不吃冷却、不多写 KV）', async () => {
+  world.trafficGb = 10;
+  world.status = 'Stopped';
+  const { ctx } = await makeContext();
+
+  await runStart(ctx);
+
+  const info = ctx.state['i-abc123']!;
+  assert.ok(info.pending_start_ts, 'pending_start_ts 该有');
+  assert.equal(info.resumed, undefined, '开机通知不该冒充 resumed 事件');
+  assert.equal(info.started, undefined, '不该新增事件时间戳字段');
+});
+
+test('连续两次开机：每次都通知，不吃冷却', async () => {
+  world.trafficGb = 10;
+  world.status = 'Stopped';
+  const { ctx } = await makeContext();
+
+  await runStart(ctx);
+  // 下一轮它还是 Stopped → 重试路径，仍要再通知一次
+  await runStart({ ...ctx, now: () => ctx.now() + 1800_000 });
+
+  assert.equal(world.messages.length, 2);
+  assert.deepEqual(world.ecsCalls, ['StartInstance', 'StartInstance']);
+});
+
+test('预算不够时照样开机，只是通知被跳过', async () => {
+  world.trafficGb = 10;
+  world.status = 'Stopped';
+  // inspect 2 + StartInstance 1 = 3，通知那 1 个没有
+  const { ctx } = await makeContext({ budgetLimit: 3 });
+
+  const outcome = await runStart(ctx);
+
+  assert.equal(outcome.started, 1, '通知发不出去也不能不敢开机');
+  assert.deepEqual(world.ecsCalls, ['StartInstance']);
+  assert.equal(world.messages.length, 0);
+});
+
 test('流量安全 + Running：什么都不做', async () => {
   world.trafficGb = 10;
   world.status = 'Running';

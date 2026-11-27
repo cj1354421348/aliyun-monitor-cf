@@ -114,6 +114,30 @@ async function notify(
 }
 
 /**
+ * 立即发一条通知：不冷却、不写状态。
+ *
+ * 「开机指令已下发」这类事件每次发生都该让你知道。拿 notify() 的冷却机制
+ * 去表达「永不冷却」是把它当成了别的东西 —— cooldown=0 虽然能跑通，但会
+ * 顺手往 InstanceState 里塞一个没有任何读者的事件时间戳，每次开机白白多
+ * 一次 KV 写入。这里只保留真正要的两件事：预算记账 + 发送。
+ */
+async function notifyNow(
+  ctx: TickContext,
+  instanceId: string,
+  title: string,
+  message: string | (() => Promise<string>),
+): Promise<boolean> {
+  if (!ctx.budget.take(1)) {
+    ctx.log.warn(`[${instanceId}] 子请求预算耗尽，跳过通知 ${title}`);
+    return false;
+  }
+  const text = typeof message === 'function' ? await message() : message;
+  const result = await sendTelegram(ctx.config.telegram, title, text, { log: ctx.log });
+  if (!result.ok) ctx.log.warn(`[${instanceId}] ${title} 发送失败: ${result.reason}`);
+  return result.ok;
+}
+
+/**
  * 余额行，带预算记账。
  *
  * 余额是「锦上添花」的信息：预算不够时宁可少这一行，也不能因为
@@ -299,6 +323,19 @@ export async function handleTrafficSafe(
 
     info.pending_start_ts = ctx.now();
     ctx.log.info(`[${name}] StartInstance 命令已发送，等下次开机检查验证`);
+
+    // 先写状态、后发通知：消息发不出去也不能影响「下次 tick 验证」这条链路。
+    // 文案严格沿用三段式（机器 / 当前流量 / 动作），和 overlimit、resumed、
+    // start_failed 同构，TG 里这几条看起来才是一套东西。
+    // 明说「指令已下发」而不是「已开机」—— 这时实例可能还没真的 Running。
+    await notifyNow(ctx, instanceId, '开机通知', async () => {
+      const line = await balanceLineSafe(ctx, creds, user);
+      return (
+        `机器: ${sanitizeMd(name)}\n当前流量: ${trafficGb.toFixed(2)}GB${line}\n` +
+        '动作: 已下发开机指令 🚀\n' +
+        '（指令发出即通知，下轮开机检查才确认是否真的 Running）'
+      );
+    });
     return true;
   }
 
